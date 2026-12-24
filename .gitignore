@@ -1,0 +1,15 @@
+# Only what's named here goes to GitHub (public). Never the signing key, backups, device logs or TV addresses.
+/*
+!/.gitignore
+!/.github/
+!/README.md
+!/LICENSE
+!/NOTICE
+!/update-vesper-shield.command
+!/shield-changes/
+.DS_Store
+__pycache__/
+*.keystore
+*.jks
+*.json
+*.apk

@@ -1,0 +1,158 @@
+name: Shield build
+on:
+  schedule:
+    - cron: "37 5 * * *"
+  push:
+    branches: [main]
+    paths: ["shield-changes/**", "update-vesper-shield.command", ".github/workflows/update.yml"]
+  workflow_dispatch:
+permissions: {}
+concurrency: { group: shield-build, cancel-in-progress: false }
+
+jobs:
+  # Runs the official code (its build and its checks), so this job never gets the signing key or a token that can write.
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions: { contents: read }
+    outputs:
+      name: ${{ steps.number.outputs.name }}
+      code: ${{ steps.number.outputs.code }}
+      new: ${{ steps.number.outputs.new }}
+      reason: ${{ steps.reason.outputs.reason }}
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false, fetch-depth: 0 }   # the build number counts the commits
+      - name: Get the official version
+        run: |
+          mkdir -p src shield-build
+          git clone -q --filter=blob:none --branch main https://github.com/KC900/vesper-home src/vesper
+          git -C src/vesper rev-parse HEAD > shield-build/source-commit
+      - name: Is there anything new?
+        id: number
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          numbers="$(shield-changes/build-number.sh src/vesper origin/main 2>&1)" || { echo "STOPPED: $numbers" | tee run.log; exit 1; }
+          name="${numbers% *}"
+          { echo "name=$name"; echo "code=${numbers#* }"; } >> "$GITHUB_OUTPUT"
+          # an answer from GitHub is needed: without one, stop instead of guessing
+          published="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[] | select(.draft | not) | .tag_name')"
+          if grep -qxF "v$name" <<<"$published"; then
+            echo "$name is published already."; exit 0
+          fi
+          newest="$(printf '%s\n' "$published" "v$name" | sort -V | tail -1)"
+          [ "$newest" = "v$name" ] || { echo "STOPPED: this build would be $name, but $newest is out already, so the Shield wouldn't take it." | tee run.log; exit 1; }
+          echo "new=true" >> "$GITHUB_OUTPUT"
+      - if: steps.number.outputs.new == 'true'
+        uses: actions/setup-java@v6
+        with: { distribution: temurin, java-version: "17" }
+      - name: Build and check
+        if: steps.number.outputs.new == 'true'
+        env: { NO_INSTALL: "1", JAVA_TOOL_OPTIONS: "-Dfile.encoding=UTF-8" }
+        run: |
+          yes 2>/dev/null | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;34.0.0" "platforms;android-30" >/dev/null || true
+          # A throwaway key: the real one is only in the next job, which runs none of the official code.
+          keytool -genkeypair -keystore shield-build/local.keystore -storepass horizon-local -keypass horizon-local \
+            -alias local -keyalg RSA -keysize 2048 -validity 30 -dname "CN=throwaway" 2>/dev/null
+          VESPER_JAVA="$JAVA_HOME" VESPER_SDK="$ANDROID_HOME" ./update-vesper-shield.command </dev/null 2>&1 | tee run.log
+      - name: Collect the app and its source
+        if: steps.number.outputs.new == 'true'
+        run: |
+          mkdir out
+          cp shield-build/VesperHome-Shield.apk out/unsigned.apk
+          cp shield-build/left-out out/left-out
+          git -C src/vesper rev-parse origin/main > out/official-commit
+          git -C src/vesper archive --prefix=vesper-shield/ -o "$PWD/out/VesperHome-source.tar.gz" HEAD launcher LICENSE NOTICE README.md
+      - if: steps.number.outputs.new == 'true'
+        uses: actions/upload-artifact@v7
+        with: { name: build, path: out, retention-days: 5 }
+      - name: Why it stopped
+        id: reason
+        if: failure()
+        run: |
+          { echo "reason<<END_$GITHUB_RUN_ID"; tail -c 3000 run.log 2>/dev/null || echo "The build stopped before it began."; echo; echo "END_$GITHUB_RUN_ID"; } >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: build
+    if: needs.build.outputs.new == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions: { contents: write, issues: write }
+    defaults: { run: { shell: bash } }
+    env:
+      GH_TOKEN: ${{ github.token }}
+      NAME: ${{ needs.build.outputs.name }}
+      CODE: ${{ needs.build.outputs.code }}
+    steps:
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@v8
+        with: { name: build, path: out }
+      - name: Sign with the fork's key
+        env: { VESPER_KEYSTORE: "${{ secrets.VESPER_KEYSTORE }}" }
+        run: |
+          [ -n "$VESPER_KEYSTORE" ] || { echo "::error::The secret VESPER_KEYSTORE isn't set."; exit 1; }
+          BT="$ANDROID_HOME/build-tools/34.0.0"   # as in the build; newer ones word the certificate line differently
+          [ -d "$BT" ] || { yes 2>/dev/null | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;34.0.0" >/dev/null || true; }
+          umask 077
+          key="$RUNNER_TEMP/key"; trap 'rm -f "$key"' EXIT
+          printf '%s' "$VESPER_KEYSTORE" | base64 -d > "$key"
+          "$BT/apksigner" sign --ks "$key" --ks-pass pass:horizon-local --key-pass pass:horizon-local --out out/VesperHome.apk out/unsigned.apk
+          # The Shield only takes the certificate it has already
+          cert="$("$BT/apksigner" verify --print-certs out/VesperHome.apk | sed -n 's/^.*certificate SHA-256 digest: //p' | sort -u)"
+          [ "$cert" = "$(cat shield-changes/signing-cert.sha256)" ] || { echo "::error::Signed with another key ($cert)."; exit 1; }
+          "$BT/aapt2" dump badging out/VesperHome.apk > badging
+          grep -qF "package: name='com.vesper.home' versionCode='$CODE' versionName='$NAME'" badging || { echo "::error::Not the app that was expected: $(head -1 badging)"; exit 1; }
+      - name: Publish
+        run: |
+          cd out
+          sha256sum VesperHome.apk > VesperHome.apk.sha256
+          {
+            echo "Official Vesper ${NAME%.*} with the Shield changes, build ${NAME##*.}. It passed Vesper's regression checks."
+            echo
+            if [ -s left-out ]; then echo "**Left out, no longer fits the official code:**"; sed 's/^/- /' left-out; else echo "All Shield changes are in."; fi
+            echo
+            echo "- Official commit: https://github.com/KC900/vesper-home/commit/$(cat official-commit)"
+            echo "- Shield changes: https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA/shield-changes"
+            echo "- SHA-256 of VesperHome.apk: \`$(cut -d' ' -f1 VesperHome.apk.sha256)\`"
+          } > notes.md
+          # gh uploads to a draft first, so the Shield never see a release without its app
+          gh release create "v$NAME" VesperHome.apk VesperHome.apk.sha256 VesperHome-source.tar.gz -R "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --latest -t "Vesper Home v$NAME" -F notes.md
+          for n in $(gh issue list -R "$GITHUB_REPOSITORY" --state open --label build-stopped --json number --jq '.[].number'); do
+            gh issue close "$n" -R "$GITHUB_REPOSITORY" -c "Published v$NAME."
+          done
+
+  # Nothing was published: say so in an issue (GitHub emails the owner), once per official version and reason.
+  tell:
+    needs: [build, publish]
+    if: failure()
+    runs-on: ubuntu-latest
+    permissions: { issues: write }
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: ${{ needs.build.outputs.name }}
+          REASON: ${{ needs.build.outputs.reason }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          title="No Shield build for ${NAME:-the newest Vesper}"
+          open="$(gh issue list -R "$GITHUB_REPOSITORY" --state open --label build-stopped --json title --jq '.[].title')"
+          grep -qxF "$title" <<<"$open" && exit 0
+          gh label create build-stopped -R "$GITHUB_REPOSITORY" 2>/dev/null || true
+          {
+            echo "@$OWNER The build stopped and nothing was published. The Shield keeps the version it has."
+            echo; echo '````'; echo "${REASON:-Signing or publishing failed.}"; echo '````'; echo
+            echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          } > body.md
+          gh issue create -R "$GITHUB_REPOSITORY" --label build-stopped -t "$title" -F body.md
+
+  # GitHub switches off schedules after 60 days without changes to a repo; this starts the count again.
+  stay-on:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions: { actions: write }
+    steps:
+      - run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/update.yml/enable"
+        env: { GH_TOKEN: "${{ github.token }}" }
