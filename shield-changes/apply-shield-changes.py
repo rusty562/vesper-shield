@@ -3,7 +3,7 @@
 
 Usage: apply-shield-changes.py <source folder> [change names to use...]
 With no names, every change is tried. Prints one line per change: "ok <name>", "skip <name>: <why>" or "required <name>: <why>".
-The required one (fork-updates: the in-app updater) can't be left out: then nothing is written and the exit code is 2.
+The required ones (fork-updates and fork-address: the in-app updater) can't be left out: then nothing is written and the exit code is 2.
 Each change is its own file here (Shield*.java) plus a few one-line calls into it, put next to code found by pattern, so it still
 finds its place when the developer moves things around. A change whose place can't be found is left out whole.
 """
@@ -30,11 +30,12 @@ def replace(pattern, line, start=None):
 # name: (file, [steps]). Every step must find its place, or the change is skipped.
 CHANGES = {
     "fork-updates": ("Updater.java", [ # "Check for updates" looks at your own builds
-        replace(r'(String RELEASE_API = )"[^"]*";', r"\1ShieldUpdates.RELEASE_API;"),
-        replace(r'(String DEFAULT_APK_URL = )"[^"]*";', r"\1ShieldUpdates.APK_URL;"),
         replace(r'(Pattern TITLE = Pattern\.compile\(".*)\)"\);', r'\1" + ShieldUpdates.BUILD + ")");'),
         replace(r'(Pattern PLAIN = Pattern\.compile\("[^"]*")\);', r"\1 + ShieldUpdates.BUILD);"),
         replace(r'path\.startsWith\("/KC900/vesper-home/releases/"\)', r"(\g<0> || path.startsWith(ShieldUpdates.RELEASES))"),
+    ]),
+    "fork-address": ("Http.java", [ # the updater's question to GitHub goes to your own releases
+        replace(r"return get\(url, 8000, 12000\);", "return get(ShieldUpdates.at(url), 8000, 12000);"),
     ]),
     "dock-icon": ("Apps.java", [
         after(r"a\.banner = .*\? packed : null;", "ShieldDockIcon.dockIcon(a, ri, pm); // Shield fork"),
@@ -59,8 +60,8 @@ CHANGES = {
 }
 
 # Each change's own file, and the lines the on-screen text check needs about its texts.
-REQUIRED = ["fork-updates"]
-FILES = {"fork-updates": "ShieldUpdates.java", "dock-icon": "ShieldDockIcon.java", "source-badge": "ShieldSourceBadge.java", "prefer-nuvio": "ShieldPreferNuvio.java",
+REQUIRED = ["fork-updates", "fork-address"]
+FILES = {"fork-updates": "ShieldUpdates.java", "fork-address": "ShieldUpdates.java", "dock-icon": "ShieldDockIcon.java", "source-badge": "ShieldSourceBadge.java", "prefer-nuvio": "ShieldPreferNuvio.java",
          "watch-next-log": "ShieldWatchNextLog.java", "bulk-stamps": "ShieldBulkStamps.java"}
 TEXT_LIST = "launcher/tests/texts-to-move.tsv"
 TEXT_LINES = {"watch-next-log": ["data\tShieldWatchNextLog.DIAG_TAG\tVesperDiag"],
