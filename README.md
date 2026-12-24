@@ -4,7 +4,7 @@ Shield builds of [Vesper Home](https://github.com/KC900/vesper-home) by KC900. N
 
 **To install or update on the TV:** open the Downloader app and enter code **9079632**. It always gets the newest build.
 
-- Once a day, GitHub takes the newest official version, adds the Shield changes in `shield-changes/`, builds it, runs Vesper's own regression checks and publishes the signed app under [Releases](../../releases).
+- Every 3 hours, GitHub looks for a new official version. It takes the newest official version, adds the Shield changes in `shield-changes/`, builds it, runs Vesper's own regression checks and publishes the signed app under [Releases](../../releases).
 - In the app: **Settings → Backup & updates → About & updates**, then **Install now**.
 - A version such as `1.9.0.133` is official 1.9.0, Shield build 133.
 - Changes that no longer fit a new official version are left out and named in the release. If a required one doesn't fit, nothing is published and an issue is opened here.
